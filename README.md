@@ -43,7 +43,9 @@ pi-local run inkling
 
 - 首次使用：若尚未安裝 `uv`，App 會顯示官方安裝說明；回到 App 後可按「準備環境」。
 - 按「下載模型…」，貼上 Hugging Face 模型網址（含 `/tree/main`）或輸入 MLX 模型名稱（`組織/模型`）。系統會預先檢查模型格式、自動從模型設定檔偵測 Context 長度與圖片／推理能力，並以寫入容量與總大小顯示下載進度。
-- 按「取消下載」可中斷傳輸。到「未完成的下載」繼續下載，或刪除未註冊模型的檔案。下載時按 `Cmd+Q` 可選擇中斷並結束；其他操作完成後才能結束。
+- 下載進度固定在視窗頂端。App 或新版終端機發起的下載，皆可在進度條旁「暫停／繼續」或「取消」。暫停會保留目前的下載工作，不需重新發起；舊版終端機發起的下載只顯示進度。
+- 下載期間可以瀏覽模型、複製指令、查看設定或執行診斷，也能控制伺服器並移除其他儲存庫的模型。不能移除正在下載或更新的儲存庫；新的下載和儲存設定仍須等目前下載完成。
+- 「暫停」保留進度，可繼續同一筆下載。「取消」會清理本次未完成的檔案與空資料夾，保留原有模型和其他版本共用的快取。App 發起的下載可按 `Cmd+Q` 中斷並結束；結束 App 不會中斷獨立的終端機下載。
 - 按「載入」切換模型，或一鍵複製 `pi-local run <alias>` 指令串接 Pi；亦可在「操作」選單調整模型設定、檢查更新、啟用新版、回復上一版本或移除模型（可選擇「移除並刪除快取檔案」或「只移除註冊、保留共用快取」），並在伺服器「更多」選單單獨更新 `mlx-vlm` 執行環境。
 - 關閉 App 視窗不等於停止模型；要釋放記憶體，請按「停止伺服器」。
 
@@ -71,7 +73,7 @@ Run the desktop smoke tests with `bash macos/test-app.sh`.
 | `pi-local update [alias] [--runtime [--no-models]]` | Download and stage newer revisions without switching; `--runtime` upgrades `mlx-vlm` (requires server stopped) |
 | `pi-local activate <alias>` | Load and test the staged revision with a streaming reply before updating Pi |
 | `pi-local rollback <alias>` | Load and test the previous revision, then restore it in Pi |
-| `pi-local rm <alias> [--purge-cache \| --purge-model-cache]` | Unregister a model; `--purge-cache` previews and confirms deletion of the registered revision; `--purge-model-cache` deletes the repo's cached revisions and partial downloads unless another alias references it |
+| `pi-local rm <alias> [--purge-cache \| --purge-model-cache]` | Unregister a model; `--purge-cache` previews and confirms deletion of the registered revision; `--purge-model-cache` deletes the repo's cached revisions, partial downloads, lock files, and shared blobs no other cached model uses, unless another alias references the repo |
 | `pi-local start <alias>` | Load a model on `127.0.0.1` (stops any previously loaded model first) |
 | `pi-local stop` | Stop the local server and release memory |
 | `pi-local status` | Print endpoint, PID, active model, and `/health` response |

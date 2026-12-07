@@ -32,6 +32,26 @@ struct SmokeTests {
             fatalError("Expected a normalized repository ID")
         }
 
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let state = try decoder.decode(DesktopState.self, from: Data("""
+            {"has_python":true,"has_uv":true,"models":[],"download":{
+                "repo":"org/model","files":{"done":2,"total":5},"bytes":128,
+                "total_bytes":512,"started":true,"finished":false,"allows_server_actions":true,
+                "control_socket":"/tmp/test/download.sock","paused":true,"cancelling":false
+            }}
+            """.utf8))
+        precondition(state.download?.repo == "org/model")
+        precondition(state.download?.bytes == 128 && state.download?.totalBytes == 512)
+        precondition(state.download?.files?.done == 2 && state.download?.files?.total == 5)
+        precondition(state.download?.allowsServerActions == true)
+        precondition(state.download?.paused == true && state.download?.cancelling == false)
+        precondition(state.download?.controlSocket == "/tmp/test/download.sock")
+        let legacyState = try decoder.decode(DesktopState.self, from: Data("""
+            {"has_python":true,"has_uv":true,"models":[]}
+            """.utf8))
+        precondition(legacyState.download == nil)
+
         let pending = ProcessControl()
         precondition(pending.cancel())
         do {

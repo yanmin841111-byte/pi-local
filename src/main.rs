@@ -1,5 +1,7 @@
 mod config;
 mod desktop;
+mod download_control;
+mod download_progress;
 mod hf;
 mod pi_sync;
 mod runtime;
@@ -137,6 +139,13 @@ enum Commands {
     /// Machine-readable snapshot for the native macOS app
     #[command(hide = true)]
     DesktopState,
+    /// Control the active download without taking the registry lock
+    #[command(hide = true)]
+    DesktopDownloadControl {
+        #[arg(value_enum)]
+        action: download_control::Action,
+        socket: PathBuf,
+    },
     /// Delete files left by a cancelled download for an unregistered model
     #[command(hide = true)]
     DesktopClearDownload { repo: String },
@@ -145,7 +154,11 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let read_only = match &cli.command {
-        Commands::Ls | Commands::Status | Commands::Doctor | Commands::DesktopState => true,
+        Commands::Ls
+        | Commands::Status
+        | Commands::Doctor
+        | Commands::DesktopState
+        | Commands::DesktopDownloadControl { .. } => true,
         Commands::Config {
             context,
             max_tokens,
@@ -155,11 +168,26 @@ fn main() -> Result<()> {
         } => context.is_none() && max_tokens.is_none() && reasoning.is_none() && vision.is_none(),
         _ => false,
     };
-    let lock = if read_only {
-        None
-    } else {
-        Some(config::lock_state()?)
-    };
+    let can_overlap_download = matches!(
+        &cli.command,
+        Commands::Start { .. }
+            | Commands::Stop
+            | Commands::Run { .. }
+            | Commands::Rm { .. }
+            | Commands::DesktopClearDownload { .. }
+    );
+    let _model_lock = (!read_only && !can_overlap_download)
+        .then(config::lock_model_changes)
+        .transpose()?;
+    // Pull/update hold the model lock across the transfer, but acquire the
+    // registry lock only for setup and commits so server commands can run.
+    let manages_state_lock = matches!(
+        &cli.command,
+        Commands::Pull { .. } | Commands::Update { .. }
+    );
+    let lock = (!read_only && !manages_state_lock)
+        .then(config::lock_state)
+        .transpose()?;
     match cli.command {
         Commands::Init { port, venv } => cmd_init(port, venv),
         Commands::Pull {
@@ -226,6 +254,9 @@ fn main() -> Result<()> {
         Commands::Run { alias, pi_args } => cmd_run(&alias, pi_args, lock),
         Commands::Doctor => cmd_doctor(),
         Commands::DesktopState => desktop::print_state(),
+        Commands::DesktopDownloadControl { action, socket } => {
+            download_control::send(action, &socket)
+        }
         Commands::DesktopClearDownload { repo } => cmd_clear_download(&repo),
     }
 }
@@ -265,7 +296,9 @@ fn cmd_pull(
     extra_args: Vec<String>,
 ) -> Result<()> {
     let repo = hf::normalize_repo(repo_input)?;
-    let mut reg = Registry::load()?;
+    let state_lock = config::lock_state()?;
+    let _repo_lock = config::lock_repo(&repo)?;
+    let reg = Registry::load()?;
     let model_alias = alias.unwrap_or_else(|| default_alias_from_repo(&repo));
     anyhow::ensure!(
         runtime::valid_alias(&model_alias),
@@ -281,7 +314,12 @@ fn cmd_pull(
     if let Some(mt) = max_tokens {
         anyhow::ensure!(mt >= 1, "Max output tokens must be at least 1");
     }
+    let mut progress = download_progress::DownloadTracker::start(&repo);
     runtime::ensure_venv(&reg)?;
+    drop(state_lock);
+    if let Some(progress) = &mut progress {
+        progress.allow_server_actions();
+    }
 
     println!("Querying Hugging Face for `{repo}`...");
     let info = hf::fetch_model_info(&repo)?;
@@ -294,7 +332,13 @@ fn cmd_pull(
         hf::format_bytes(info.used_storage)
     );
 
-    let local_path = hf::snapshot_download(&reg.python_bin(), &repo, &info.sha, info.used_storage)?;
+    let local_path = hf::snapshot_download(
+        &reg.python_bin(),
+        &repo,
+        &info.sha,
+        info.used_storage,
+        progress.as_mut(),
+    )?;
     let detected = hf::inspect_snapshot(&local_path, &repo);
     let context_window = context.unwrap_or(detected.context_window);
     let resolved_max_tokens = match max_tokens {
@@ -323,6 +367,12 @@ fn cmd_pull(
         extra_args,
     };
 
+    let _state_lock = config::wait_for_state()?;
+    let mut reg = Registry::load()?;
+    anyhow::ensure!(
+        reg.find_model(&model_alias).is_none(),
+        "Alias `{model_alias}` was registered while the model was downloading"
+    );
     reg.upsert_model(entry);
     reg.save()?;
     let synced = pi_sync::sync_models_json(&reg)?;
@@ -443,7 +493,8 @@ fn cmd_ls() -> Result<()> {
 }
 
 fn cmd_update(alias: Option<String>, upgrade_rt: bool, no_models: bool) -> Result<()> {
-    let mut reg = Registry::load()?;
+    let state_lock = config::lock_state()?;
+    let reg = Registry::load()?;
     if upgrade_rt {
         anyhow::ensure!(
             runtime::read_running_pid(&reg).is_none(),
@@ -456,6 +507,8 @@ fn cmd_update(alias: Option<String>, upgrade_rt: bool, no_models: bool) -> Resul
         }
     }
 
+    drop(state_lock);
+    let single_target = alias.is_some();
     let targets: Vec<String> = match alias {
         Some(a) => vec![a],
         None => reg.models.iter().map(|m| m.alias.clone()).collect(),
@@ -470,9 +523,17 @@ fn cmd_update(alias: Option<String>, upgrade_rt: bool, no_models: bool) -> Resul
 
     let mut staged_count = 0usize;
     for target in &targets {
-        let Some(existing) = reg.find_model(target).cloned() else {
-            bail!("Unknown model alias `{target}`");
+        let state_lock = config::wait_for_state()?;
+        let current = Registry::load()?;
+        let Some(existing) = current.find_model(target).cloned() else {
+            if single_target {
+                bail!("Unknown model alias `{target}`");
+            }
+            println!("Skipping removed model `{target}`.");
+            continue;
         };
+        let _repo_lock = config::lock_repo(&existing.repo)?;
+        drop(state_lock);
         println!("Checking `{}` ({})...", existing.alias, existing.repo);
         let info = hf::fetch_model_info(&existing.repo)?;
         if info.sha == existing.revision {
@@ -488,17 +549,30 @@ fn cmd_update(alias: Option<String>, upgrade_rt: bool, no_models: bool) -> Resul
             &info.sha[..info.sha.len().min(8)],
             hf::format_bytes(info.used_storage)
         );
+        let mut progress = download_progress::DownloadTracker::start(&existing.repo);
+        if let Some(progress) = &mut progress {
+            progress.allow_server_actions();
+        }
         let new_path = hf::snapshot_download(
             &reg.python_bin(),
             &existing.repo,
             &info.sha,
             info.used_storage,
+            progress.as_mut(),
         )?;
-        let mut updated = existing;
+        let _state_lock = config::wait_for_state()?;
+        let mut current = Registry::load()?;
+        let mut updated = current
+            .find_model(target)
+            .filter(|entry| entry.repo == existing.repo && entry.revision == existing.revision)
+            .cloned()
+            .with_context(|| {
+                format!("Model `{target}` changed while its update was downloading")
+            })?;
         updated.revision = info.sha;
         updated.local_path = new_path;
-        reg.pending.insert(target.clone(), updated);
-        reg.save()?;
+        current.pending.insert(target.clone(), updated);
+        current.save()?;
         staged_count += 1;
         println!("Staged `{target}`. Run `pi-local activate {target}` to test and switch.");
     }
@@ -580,6 +654,7 @@ fn cmd_activate(alias: &str, rollback: bool) -> Result<()> {
 
 fn cmd_clear_download(repo_input: &str) -> Result<()> {
     let repo = hf::normalize_repo(repo_input)?;
+    let _repo_lock = config::lock_repo(&repo)?;
     let reg = Registry::load()?;
     anyhow::ensure!(
         !reg.models
@@ -599,6 +674,7 @@ fn cmd_rm(alias: &str, purge_cache: bool, full_cleanup: bool) -> Result<()> {
         .find_model(alias)
         .cloned()
         .with_context(|| format!("Unknown model alias `{alias}`"))?;
+    let _repo_lock = config::lock_repo(&removed.repo)?;
     if purge_cache {
         anyhow::ensure!(
             !reg.models

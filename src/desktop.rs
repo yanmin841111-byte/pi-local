@@ -1,17 +1,18 @@
-use crate::{config::Registry, hf, runtime};
+use crate::{config::Registry, download_progress, hf, runtime};
 use anyhow::Result;
 use serde_json::json;
 
 pub fn print_state() -> Result<()> {
     let reg = Registry::load()?;
     let pid = runtime::read_running_pid(&reg);
-    let state = state_json(
+    let mut state = state_json(
         &reg,
         pid,
         runtime::is_runtime_ready(&reg),
         runtime::find_uv().is_some(),
         runtime::find_pi().is_some(),
     );
+    state["download"] = json!(download_progress::active_download());
     println!("{state}");
     Ok(())
 }

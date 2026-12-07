@@ -1,10 +1,16 @@
+use crate::download_control::WorkerControl;
+use crate::download_progress::{DownloadTracker, Event};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct HfSibling {
@@ -220,6 +226,7 @@ pub fn snapshot_download(
     repo: &str,
     revision: &str,
     expected_bytes: u64,
+    mut progress: Option<&mut DownloadTracker>,
 ) -> Result<PathBuf> {
     if !python_bin.exists() {
         bail!(
@@ -228,12 +235,19 @@ pub fn snapshot_download(
         );
     }
 
+    let receipt =
+        tempfile::NamedTempFile::new().context("Could not create download cache receipt")?;
     let mut cmd = Command::new(python_bin);
     cmd.arg("-c")
-        .arg(include_str!("hf_snapshot.py"))
+        .arg(concat!(
+            include_str!("hf_cache_cleanup.py"),
+            "\n",
+            include_str!("hf_snapshot.py")
+        ))
         .arg(repo)
         .arg(revision)
         .arg(expected_bytes.to_string())
+        .arg(receipt.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if std::env::var_os("HF_TOKEN").is_none()
@@ -242,21 +256,127 @@ pub fn snapshot_download(
         cmd.env("HF_TOKEN", token);
     }
 
-    let output = cmd
-        .output()
+    let mut controls = WorkerControl::new(progress.as_deref_mut())?;
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("Failed to execute {}", python_bin.display()))?;
-
-    if !output.status.success() {
-        bail!("Model download failed with exit status {}", output.status);
+    let stdout = child.stdout.take().expect("downloader stdout is piped");
+    let (send, lines) = mpsc::sync_channel(32);
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n') {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stream_to_app = std::env::var("PI_LOCAL_DESKTOP_PROGRESS").as_deref() == Ok("1");
+    let worker_pid = child.id();
+    let mut xet_logs = None;
+    let tick = Duration::from_millis(100);
+    let result = (|| -> Result<PathBuf> {
+        let mut path = None;
+        let mut status = None;
+        let mut eof = false;
+        while status.is_none() || !eof {
+            if status.is_none() {
+                status = child.try_wait()?;
+                if status.is_none() {
+                    controls.tick(&mut child, progress.as_deref_mut());
+                }
+            }
+            if eof {
+                if status.is_none() {
+                    thread::sleep(tick);
+                }
+                continue;
+            }
+            let line = match lines.recv_timeout(tick) {
+                Ok(line) => line.context("Failed to read model download progress")?,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    eof = true;
+                    continue;
+                }
+            };
+            let line = String::from_utf8_lossy(&line);
+            if let Some(json) = line.strip_prefix("PI_LOCAL_PROGRESS=")
+                && let Ok(event) = serde_json::from_str::<Event>(json)
+            {
+                if let Some(tracker) = progress.as_deref_mut() {
+                    tracker.report(event);
+                }
+                if stream_to_app {
+                    eprintln!("{line}");
+                }
+            } else if let Some(dir) = line.strip_prefix("PI_LOCAL_XET_LOGS=") {
+                xet_logs = Some(PathBuf::from(dir.trim_end_matches('\r')));
+            } else if let Some(snapshot) = line.strip_prefix("PI_LOCAL_SNAPSHOT=") {
+                path = Some(PathBuf::from(snapshot.trim_end_matches('\r')));
+            }
+        }
+        let status = status.expect("downloader has exited");
+        controls.finish(progress.as_deref_mut());
+        anyhow::ensure!(!controls.cancelled(), "Download cancelled");
+        anyhow::ensure!(
+            status.success(),
+            "Model download failed with exit status {status}"
+        );
+        path.context("Download completed but snapshot path was not returned")
+    })();
+    drop(lines);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    let _ = reader.join();
+    if let Some(dir) = xet_logs {
+        remove_worker_logs(&dir, worker_pid);
+    }
+    if controls.cancelled() && receipt.as_file().metadata()?.len() > 0 {
+        clean_cancelled_cache(python_bin, repo, revision, receipt.path())
+            .context("Download cancelled, but cache cleanup failed")?;
+    }
+    result
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines().rev() {
-        if let Some(path) = line.strip_prefix("PI_LOCAL_SNAPSHOT=") {
-            return Ok(PathBuf::from(path.trim()));
+/// hf_xet writes one `xet_<timestamp>_<pid>.log` per downloader process.
+fn remove_worker_logs(dir: &Path, pid: u32) {
+    if !dir.is_absolute() {
+        return;
+    }
+    let suffix = format!("_{pid}.log");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("xet_")
+            && name.ends_with(&suffix)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    bail!("Download completed but snapshot path was not returned")
+}
+
+fn clean_cancelled_cache(python: &Path, repo: &str, revision: &str, receipt: &Path) -> Result<()> {
+    let status = Command::new(python)
+        .arg("-c")
+        .arg(concat!(
+            include_str!("hf_cache_cleanup.py"),
+            "\nimport sys\nclean_cache(*sys.argv[1:])\n"
+        ))
+        .arg(repo)
+        .arg(revision)
+        .arg(receipt)
+        .status()
+        .context("Could not start the cache cleanup")?;
+    anyhow::ensure!(
+        status.success(),
+        "Cache cleanup failed with exit status {status}"
+    );
+    Ok(())
 }
 
 /// Inspect downloaded model config files to infer sensible defaults for
@@ -449,8 +569,8 @@ sys.exit('Snapshot is not present in this Hugging Face cache')
     Ok(())
 }
 
-/// Remove the exact repo cache directories, including blobs, revisions and
-/// incomplete files. Never remove shared Xet chunks or lock files.
+/// Remove the exact repo cache directories, including blobs, revisions,
+/// incomplete files, lock files, and shared-store blobs no other repo uses.
 pub fn purge_model_cache<'a>(
     python: &Path,
     repo: &str,
@@ -506,19 +626,45 @@ pub fn purge_model_cache<'a>(
                 );
                 existing.push(target);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => existing.push(target),
             Err(err) => {
                 return Err(err).with_context(|| format!("Cannot read {}", target.display()));
             }
         }
     }
     for target in existing {
-        match std::fs::remove_dir_all(&target) {
-            Ok(()) => println!("Cleared model cache: {}", target.display()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {} // Same cache reached via another path.
-            Err(err) => {
-                return Err(err).with_context(|| format!("Cannot remove {}", target.display()));
+        // The same cache may be reached via two paths (e.g. /tmp and /private/tmp).
+        let present = target.symlink_metadata().is_ok();
+        if python.is_file() {
+            // Also removes lock files and the shared-store blobs (huggingface_hub >= 2)
+            // that only this repo referenced; a plain directory delete would orphan them.
+            let cache = target.parent().context("Missing Hugging Face cache root")?;
+            let status = Command::new(python)
+                .arg("-c")
+                .arg(concat!(
+                    include_str!("hf_cache_cleanup.py"),
+                    "\nimport sys\npurge_repo(*sys.argv[1:])\n"
+                ))
+                .arg(cache)
+                .arg(repo)
+                .status()
+                .context("Could not start the cache cleanup")?;
+            anyhow::ensure!(
+                status.success(),
+                "Cache cleanup failed for {} ({status})",
+                target.display()
+            );
+        } else if present {
+            match std::fs::remove_dir_all(&target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue, // Same cache reached via another path.
+                Err(err) => {
+                    return Err(err).with_context(|| format!("Cannot remove {}", target.display()));
+                }
             }
+        }
+        if present {
+            println!("Cleared model cache: {}", target.display());
         }
     }
     Ok(())
@@ -540,6 +686,19 @@ pub fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::config::{BackendKind, ModelEntry};
+
+    #[test]
+    fn removes_only_the_finished_workers_xet_log() -> Result<()> {
+        let logs = tempfile::tempdir()?;
+        let mine = logs.path().join("xet_20261207T172129836+0800_4242.log");
+        let other = logs.path().join("xet_20261207T172129836+0800_14242.log");
+        std::fs::write(&mine, "log")?;
+        std::fs::write(&other, "log")?;
+        remove_worker_logs(logs.path(), 4242);
+        assert!(!mine.exists());
+        assert!(other.exists());
+        Ok(())
+    }
 
     #[test]
     fn full_cleanup_removes_only_the_selected_repo() -> Result<()> {

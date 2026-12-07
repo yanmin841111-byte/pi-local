@@ -180,15 +180,50 @@ pub fn default_alias_from_repo(repo: &str) -> String {
         .collect()
 }
 
-pub fn lock_state() -> Result<fs::File> {
-    fs::create_dir_all(state_dir())?;
-    let lock = fs::OpenOptions::new()
+fn open_lock(name: &str) -> Result<fs::File> {
+    let root = state_dir();
+    fs::create_dir_all(&root)?;
+    Ok(fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state_dir().join("operation.lock"))?;
+        .open(root.join(name))?)
+}
+
+pub fn lock_state() -> Result<fs::File> {
+    let lock = open_lock("operation.lock")?;
     lock.try_lock()
         .context("Another pi-local operation is in progress")?;
+    Ok(lock)
+}
+
+/// Wait to register a completed download if a server command is still running.
+pub fn wait_for_state() -> Result<fs::File> {
+    let lock = open_lock("operation.lock")?;
+    lock.lock().context("Could not lock the model registry")?;
+    Ok(lock)
+}
+
+/// Serialize model/config/cache changes without blocking server controls while
+/// a download is transferring files outside of the registry lock.
+pub fn lock_model_changes() -> Result<fs::File> {
+    let lock = open_lock("model-changes.lock")?;
+    lock.try_lock()
+        .context("Another pi-local operation is in progress (model or runtime change)")?;
+    Ok(lock)
+}
+
+/// Hold across network I/O or cache deletion for a single repository. Ignore
+/// case because differently capitalized names can share a cache on macOS.
+pub fn lock_repo(repo: &str) -> Result<fs::File> {
+    anyhow::ensure!(
+        crate::hf::valid_repo(repo),
+        "Invalid Hugging Face model repository"
+    );
+    let key = repo.to_ascii_lowercase().replace('/', "--");
+    let lock = open_lock(&format!("repo-{key}.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("Model repository `{repo}` is busy with another operation"))?;
     Ok(lock)
 }
 

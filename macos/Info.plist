@@ -5,6 +5,7 @@
     <key>CFBundleIdentifier</key><string>io.github.yanmin841111-byte.pi-local</string>
     <key>CFBundleName</key><string>Pi Local</string>
     <key>CFBundleDisplayName</key><string>Pi Local</string>
+    <key>CFBundleIconFile</key><string>PiLocal.icns</string>
     <key>CFBundleExecutable</key><string>PiLocal</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>

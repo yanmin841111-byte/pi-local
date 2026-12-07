@@ -54,6 +54,44 @@ enum ModelAction {
     static let config = AppCopy("更新模型設定", "Save model settings")
 }
 
+enum AuxiliaryAction {
+    case start(String), stop, status, doctor
+    case remove(ModelInfo, purge: Bool)
+
+    var title: AppCopy {
+        switch self {
+        case .start: ModelAction.start
+        case .stop: ModelAction.stop
+        case .status: ModelAction.status
+        case .doctor: ModelAction.doctor
+        case .remove: ModelAction.remove
+        }
+    }
+
+    var arguments: [String] {
+        switch self {
+        case .start(let alias): ["start", "--", alias]
+        case .stop: ["stop"]
+        case .status: ["status"]
+        case .doctor: ["doctor"]
+        case .remove(let model, let purge): purge ? ["rm", "--purge-model-cache", "--", model.alias] : ["rm", "--", model.alias]
+        }
+    }
+
+    var changesRegistry: Bool {
+        switch self {
+        case .start, .stop, .remove: true
+        case .status, .doctor: false
+        }
+    }
+}
+
+struct AuxiliaryResult {
+    let message: AppCopy
+    var details = ""
+    var failed = false
+}
+
 struct ModelInfo: Decodable, Identifiable, Sendable {
     let alias: String
     let repo: String
@@ -77,6 +115,7 @@ struct DesktopState: Decodable, Sendable {
     let hasUv: Bool
     let hasPi: Bool?
     let models: [ModelInfo]
+    let download: DownloadProgress?
 }
 
 struct CommandResult: Sendable {
@@ -165,13 +204,34 @@ final class ProcessControl: @unchecked Sendable {
     }
 }
 
-struct DownloadProgress {
+struct DownloadFiles: Decodable, Sendable {
+    let done: Int64
+    let total: Int64
+}
+
+struct DownloadProgress: Decodable, Sendable {
     let repo: String
-    var files: (done: Int64, total: Int64)?
+    var files: DownloadFiles?
     var bytes: Int64 = 0
     var totalBytes: Int64?
     var started = false
     var finished = false
+    var allowsServerActions: Bool?
+    var controlSocket: String?
+    var paused: Bool?
+    var cancelling: Bool?
+}
+
+enum DownloadControlAction: String {
+    case pause, resume, cancel
+
+    var title: AppCopy {
+        switch self {
+        case .pause: AppCopy("暫停下載", "Pause Download")
+        case .resume: AppCopy("繼續下載", "Resume Download")
+        case .cancel: AppCopy("取消下載", "Cancel Download")
+        }
+    }
 }
 
 enum RepoValidator {
@@ -336,7 +396,11 @@ final class Dashboard: ObservableObject {
     @Published private(set) var elapsedSeconds = 0
     @Published private(set) var cancelling = false
     @Published private(set) var canCancelRunning = false
+    @Published private(set) var downloadControlBusy = false
     @Published private(set) var interruptedRepos: Set<String>
+    @Published private(set) var auxiliaryRunning: AppCopy?
+    @Published private(set) var auxiliaryResult: AuxiliaryResult?
+    @Published var showAuxiliaryDetails = false
 
     @Published var showDiscard = false
     @Published var discardRepo: String?
@@ -366,6 +430,39 @@ final class Dashboard: ObservableObject {
     private var revision = 0
     private var refreshing = false
 
+    var externalDownload: DownloadProgress? {
+        running == nil && !connectionError ? state?.download : nil
+    }
+
+    var visibleDownload: DownloadProgress? { download ?? externalDownload }
+
+    var downloadControlStatus: DownloadProgress? {
+        guard let live = state?.download, live.repo == visibleDownload?.repo else { return nil }
+        return live
+    }
+
+    var downloadPaused: Bool { downloadControlStatus?.paused == true }
+    var downloadCancelling: Bool { cancelling || downloadControlStatus?.cancelling == true }
+    var canSendDownloadControl: Bool {
+        downloadControlStatus?.controlSocket != nil && !downloadControlBusy && !downloadCancelling
+    }
+
+    var canRunDiagnostics: Bool { state != nil && !connectionError && auxiliaryRunning == nil }
+
+    var canControlServer: Bool {
+        guard canRunDiagnostics else { return false }
+        if let externalDownload { return externalDownload.allowsServerActions == true }
+        if running == nil { return true }
+        return canCancelRunning && !cancelling && download?.started == true && download?.finished != true
+    }
+
+    var canChangeModels: Bool { canRunDiagnostics && running == nil && externalDownload == nil }
+
+    func canRemoveModel(_ model: ModelInfo) -> Bool {
+        guard canControlServer else { return false }
+        return visibleDownload?.repo.caseInsensitiveCompare(model.repo) != .orderedSame
+    }
+
     init(preferences: UserDefaults = .standard, preferredLanguages: [String] = Locale.preferredLanguages) {
         self.preferences = preferences
         language = preferences.string(forKey: Self.languageKey).flatMap(AppLanguage.init(rawValue:))
@@ -374,13 +471,15 @@ final class Dashboard: ObservableObject {
     }
 
     func refresh() async {
-        guard !refreshing, running == nil else { return }
+        guard !refreshing, running == nil || canCancelRunning else { return }
         refreshing = true
         defer { refreshing = false }
-        await readState(at: revision)
+        await readState()
     }
 
-    private func readState(at requestRevision: Int) async {
+    private func readState() async {
+        revision += 1
+        let requestRevision = revision
         do {
             let result = try await Backend.run(["desktop-state"])
             guard requestRevision == revision else { return }
@@ -429,14 +528,14 @@ final class Dashboard: ObservableObject {
             break
         case .files:
             if let done = event.done, let total = event.total, total > 0 {
-                item.files = (min(max(0, done), total), total)
+                item.files = DownloadFiles(done: min(max(0, done), total), total: total)
             }
         case .bytes:
             item.bytes = max(item.bytes, event.done ?? 0)
             if let total = event.total, total > 0 { item.totalBytes = total }
         case .finished:
-            if let files = item.files { item.files = (files.total, files.total) }
-            if let total = item.totalBytes, item.bytes > 0 { item.bytes = max(item.bytes, total) }
+            if let files = item.files { item.files = DownloadFiles(done: files.total, total: files.total) }
+            if let total = item.totalBytes { item.bytes = max(item.bytes, total) }
             item.finished = true
         }
         download = item
@@ -449,6 +548,41 @@ final class Dashboard: ObservableObject {
         guard processControl?.cancel() == true else { return false }
         cancelling = true
         return true
+    }
+
+    func requestDownloadControl(_ action: DownloadControlAction) {
+        guard let item = visibleDownload, !item.finished, !downloadControlBusy, !downloadCancelling else { return }
+        let ownsDownload = download != nil && canCancelRunning
+        guard let socket = downloadControlStatus?.controlSocket else {
+            if action == .cancel && ownsDownload { cancelRunning() }
+            return
+        }
+        downloadControlBusy = true
+        if ownsDownload && action == .cancel { cancelling = true }
+
+        Task {
+            do {
+                let result = try await Backend.run(["desktop-download-control", action.rawValue, "--", socket])
+                guard result.succeeded else {
+                    throw DownloadControlFailure(details: result.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                if !ownsDownload, action == .cancel {
+                    interruptedRepos.remove(item.repo)
+                    preferences.set(interruptedRepos.sorted(), forKey: "interruptedRepos")
+                }
+                await readState()
+            } catch {
+                if ownsDownload && action == .cancel { cancelling = false }
+                auxiliaryResult = AuxiliaryResult(
+                    message: AppCopy("無法\(action.title.zh)，下載狀態可能已變更。", "Could not complete “\(action.title.en)”. The download may have changed."),
+                    details: error.localizedDescription,
+                    failed: true
+                )
+                showAuxiliaryDetails = false
+                await readState()
+            }
+            downloadControlBusy = false
+        }
     }
 
     func resetDownloadForm() {
@@ -473,13 +607,11 @@ final class Dashboard: ObservableObject {
         let command = "pi-local run \(alias)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
-        failed = false
-        details = ""
-        showDetails = false
-        message = AppCopy(
+        showAuxiliaryDetails = false
+        auxiliaryResult = AuxiliaryResult(message: AppCopy(
             "已複製指令：\(command)（可在終端機貼上執行，或在 Pi 輸入 /model 選擇 \(alias)）",
             "Copied \(command). Paste it into Terminal, or choose \(alias) with /model in Pi."
-        )
+        ))
     }
 
     func resumeDownload(_ targetRepo: String) {
@@ -514,8 +646,52 @@ final class Dashboard: ObservableObject {
         return AppCopy("\(title.zh)失敗。\(reason.zh)", "Could not complete “\(title.en)”. \(reason.en)")
     }
 
+    func dismissAuxiliaryResult() {
+        auxiliaryResult = nil
+        showAuxiliaryDetails = false
+    }
+
+    func performAuxiliary(_ action: AuxiliaryAction) {
+        if case .remove(let model, _) = action {
+            guard canRemoveModel(model) else { return }
+        } else {
+            guard action.changesRegistry ? canControlServer : canRunDiagnostics else { return }
+        }
+        if action.changesRegistry { revision += 1 }
+        let title = action.title
+        auxiliaryRunning = title
+        auxiliaryResult = nil
+        showAuxiliaryDetails = false
+
+        Task {
+            let output: String
+            let succeeded: Bool
+            do {
+                let result = try await Backend.run(action.arguments)
+                output = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                succeeded = result.succeeded
+            } catch {
+                output = error.localizedDescription
+                succeeded = false
+            }
+            if action.changesRegistry { await readState() }
+            if succeeded, case .remove(let model, true) = action {
+                interruptedRepos.remove(model.repo)
+                preferences.set(interruptedRepos.sorted(), forKey: "interruptedRepos")
+            }
+            auxiliaryResult = AuxiliaryResult(
+                message: succeeded ? AppCopy("\(title.zh)完成。", "“\(title.en)” completed.")
+                    : friendlyFailureMessage(title: title, details: output),
+                details: output,
+                failed: !succeeded
+            )
+            showAuxiliaryDetails = !output.isEmpty && (!succeeded || !action.changesRegistry)
+            auxiliaryRunning = nil
+        }
+    }
+
     func perform(_ title: AppCopy, _ arguments: [String]) {
-        guard running == nil, state != nil, !connectionError else { return }
+        guard canChangeModels else { return }
         revision += 1
         let priorPending = Set((state?.models ?? []).filter(\.hasUpdate).map(\.alias))
         let verb = arguments.first ?? ""
@@ -539,8 +715,6 @@ final class Dashboard: ObservableObject {
         processControl = control
         let repoToClear: String? = switch verb {
         case "pull", "desktop-clear-download": arguments.last
-        case "rm" where arguments.contains("--purge-model-cache"):
-            state?.models.first { $0.alias == arguments.last }?.repo
         default: nil
         }
 
@@ -570,22 +744,26 @@ final class Dashboard: ObservableObject {
 
             timerTask?.cancel()
             timerTask = nil
-            let interrupted = cancelling && failed
+            let interrupted = failed && (cancelling || details.contains("Download cancelled"))
+            let cleanupFailed = interrupted && details.contains("cache cleanup failed")
             let activeRepo = download?.repo ?? (isPull ? arguments.last : nil)
             download = nil
             processControl = nil
             canCancelRunning = false
             liveLine = nil
 
-            await readState(at: revision)
+            await readState()
 
             if interrupted {
-                if isPull, let activeRepo, !(state?.models.contains { $0.repo == activeRepo } ?? false) {
-                    interruptedRepos.insert(activeRepo)
+                if isPull, let activeRepo {
+                    if cleanupFailed { interruptedRepos.insert(activeRepo) }
+                    else { interruptedRepos.remove(activeRepo) }
                 }
-                message = AppCopy("已取消操作。未完成的檔案已保留，可繼續下載。", "Operation canceled. Partial files were kept so you can resume the download.")
-                failed = false
-                showDetails = false
+                message = cleanupFailed
+                    ? AppCopy("下載已取消，但部分檔案未能清除。", "Download canceled, but some partial files couldn't be cleaned up.")
+                    : AppCopy("下載已取消，未完成的檔案已清理。", "Download canceled and partial files cleaned up.")
+                failed = cleanupFailed
+                showDetails = cleanupFailed
             } else if failed {
                 message = friendlyFailureMessage(title: title, details: details)
                 showDetails = !details.isEmpty
@@ -611,6 +789,11 @@ final class Dashboard: ObservableObject {
     }
 }
 
+private struct DownloadControlFailure: LocalizedError {
+    let details: String
+    var errorDescription: String? { details }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var dashboard: Dashboard?
@@ -622,7 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let dashboard, let running = dashboard.running else { return .terminateNow }
+        guard let dashboard, let running = dashboard.auxiliaryRunning ?? dashboard.running else { return .terminateNow }
         let language = dashboard.language
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -631,10 +814,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "「\(running.zh)」仍在進行，請等操作完成再結束。",
             "“\(running.en)” is still in progress. Wait for it to finish before quitting."
         ).text(in: language)
-        if dashboard.canCancelRunning, dashboard.download?.finished != true {
+        if dashboard.auxiliaryRunning == nil, dashboard.canCancelRunning, dashboard.download?.finished != true {
             alert.informativeText = AppCopy(
-                "「\(running.zh)」仍在進行。中斷後，已下載的部分檔案會保留。",
-                "“\(running.en)” is still in progress. Partial downloads are kept if you cancel."
+                "「\(running.zh)」仍在進行。取消會清除本次未完成的下載檔案。",
+                "“\(running.en)” is still in progress. Canceling cleans up this download's partial files."
             ).text(in: language)
             alert.addButton(withTitle: AppCopy("繼續執行", "Keep Running").text(in: language))
             alert.addButton(withTitle: AppCopy("中斷並結束", "Cancel and Quit").text(in: language))
@@ -662,7 +845,7 @@ struct DashboardView: View {
     @Environment(\.openWindow) private var openWindow
 
     private var disabled: Bool {
-        dashboard.state == nil || dashboard.running != nil || dashboard.connectionError
+        !dashboard.canChangeModels
     }
 
     private func t(_ zh: String, _ en: String) -> String {
@@ -676,8 +859,14 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 hero
-                if dashboard.running != nil || dashboard.message != nil || dashboard.connectionError {
+                if dashboard.visibleDownload == nil,
+                   dashboard.running != nil || dashboard.message != nil || dashboard.connectionError {
                     feedback
+                        .padding(16)
+                        .modifier(CardSurface())
+                }
+                if dashboard.auxiliaryRunning != nil || dashboard.auxiliaryResult != nil {
+                    auxiliaryFeedback
                         .padding(16)
                         .modifier(CardSurface())
                 }
@@ -695,6 +884,19 @@ struct DashboardView: View {
             .padding(28)
             .frame(maxWidth: 940)
             .frame(maxWidth: .infinity)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let progress = dashboard.visibleDownload {
+                downloadBanner(progress, external: dashboard.externalDownload != nil)
+                    .padding(14)
+                    .modifier(CardSurface())
+                    .padding(.horizontal, 28)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+                    .frame(maxWidth: 940)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 620, minHeight: 460)
@@ -727,15 +929,18 @@ struct DashboardView: View {
         ) { model in
             if isShared(model) {
                 Button(t("只移除註冊", "Unregister Only"), role: .destructive) {
-                    dashboard.perform(ModelAction.remove, ["rm", "--", model.alias])
+                    dashboard.performAuxiliary(.remove(model, purge: false))
                 }
+                .disabled(!dashboard.canRemoveModel(model))
             } else {
                 Button(t("移除並刪除快取檔案", "Remove and Delete Cached Files"), role: .destructive) {
-                    dashboard.perform(ModelAction.remove, ["rm", "--purge-model-cache", "--", model.alias])
+                    dashboard.performAuxiliary(.remove(model, purge: true))
                 }
+                .disabled(!dashboard.canRemoveModel(model))
                 Button(t("只移除註冊（保留快取檔案）", "Unregister and Keep Cached Files")) {
-                    dashboard.perform(ModelAction.remove, ["rm", "--", model.alias])
+                    dashboard.performAuxiliary(.remove(model, purge: false))
                 }
+                .disabled(!dashboard.canRemoveModel(model))
             }
             Button(cancelLabel, role: .cancel) { }
         } message: { model in
@@ -749,6 +954,7 @@ struct DashboardView: View {
             Button(t("刪除檔案", "Delete Files"), role: .destructive) {
                 dashboard.perform(ModelAction.discard, ["desktop-clear-download", "--", repo])
             }
+            .disabled(disabled)
             Button(t("保留檔案", "Keep Files"), role: .cancel) { }
         } message: { repo in
             Text(t("會刪除「\(repo)」在 Hugging Face 快取中的所有版本和未完成的下載。其他 App 可能需要重新下載此模型。", "This removes all versions and partial downloads of “\(repo)” from the Hugging Face cache. Other apps may need to download the model again."))
@@ -824,17 +1030,20 @@ struct DashboardView: View {
                     if let active = state.activeAlias, online {
                         Button(t("複製 Pi 指令", "Copy Pi Command")) { dashboard.copyRunCommand(for: active) }
                     }
-                    Button(t("停止伺服器", "Stop Server")) { dashboard.perform(ModelAction.stop, ["stop"]) }
-                        .disabled(!online)
+                    Button(t("停止伺服器", "Stop Server")) { dashboard.performAuxiliary(.stop) }
+                        .disabled(!online || !dashboard.canControlServer)
                     Menu {
-                        Button(t("檢查伺服器狀態", "Check Server Status")) { dashboard.perform(ModelAction.status, ["status"]) }
+                        Button(t("檢查伺服器狀態", "Check Server Status")) { dashboard.performAuxiliary(.status) }
+                            .disabled(!dashboard.canRunDiagnostics)
                         Button(t("同步模型至 Pi", "Sync Models to Pi")) { dashboard.perform(ModelAction.sync, ["sync"]) }
+                            .disabled(disabled)
                         Button(online ? t("更新執行環境（請先停止伺服器）", "Update Runtime (Stop Server First)") : t("更新執行環境 (mlx-vlm)", "Update Runtime (mlx-vlm)")) {
                             dashboard.perform(ModelAction.runtime, ["update", "--runtime", "--no-models"])
                         }
-                        .disabled(online)
+                        .disabled(online || disabled)
                         Divider()
-                        Button(t("環境診斷", "Run Diagnostics")) { dashboard.perform(ModelAction.doctor, ["doctor"]) }
+                        Button(t("環境診斷", "Run Diagnostics")) { dashboard.performAuxiliary(.doctor) }
+                            .disabled(!dashboard.canRunDiagnostics)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -852,7 +1061,6 @@ struct DashboardView: View {
             }
             .padding(14)
             .modifier(CardSurface())
-            .disabled(disabled)
         }
     }
 
@@ -933,7 +1141,6 @@ struct DashboardView: View {
                     }
                 }
                 .modifier(CardSurface())
-                .disabled(disabled)
             }
         }
     }
@@ -958,11 +1165,13 @@ struct DashboardView: View {
             }
             Spacer(minLength: 4)
             if !loaded {
-                Button(t("載入", "Load")) { dashboard.perform(ModelAction.start, ["start", model.alias]) }
+                Button(t("載入", "Load")) { dashboard.performAuxiliary(.start(model.alias)) }
+                    .disabled(!dashboard.canControlServer)
                     .fixedSize()
             }
             if model.hasUpdate {
                 Button(t("啟用新版", "Activate Update")) { dashboard.perform(ModelAction.activate, ["activate", model.alias]) }
+                    .disabled(disabled)
                     .fixedSize()
             }
             Menu {
@@ -970,13 +1179,15 @@ struct DashboardView: View {
                 Button(t("模型設定…", "Model Settings…")) { dashboard.openConfig(for: model) }
                 Divider()
                 Button(t("檢查更新", "Check for Updates")) { dashboard.perform(ModelAction.update, ["update", model.alias]) }
+                    .disabled(disabled)
                 Button(t("回復上一版本", "Restore Previous Version")) { dashboard.perform(ModelAction.rollback, ["rollback", model.alias]) }
-                    .disabled(!model.canRollback)
+                    .disabled(disabled || !model.canRollback)
                 Divider()
                 Button(t("移除…", "Remove…"), role: .destructive) {
                     dashboard.selectedModel = model
                     dashboard.showRemove = true
                 }
+                .disabled(!dashboard.canRemoveModel(model))
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -1030,64 +1241,124 @@ struct DashboardView: View {
         return seconds >= 3 ? t("（\(seconds) 秒）", " (\(seconds)s)") : ""
     }
 
+    private func downloadBanner(_ item: DownloadProgress, external: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                let title = if dashboard.downloadCancelling {
+                    t("正在取消下載…", "Canceling download…")
+                } else if dashboard.downloadPaused {
+                    t("下載已暫停：\(item.repo)", "Download paused: \(item.repo)")
+                } else if item.finished {
+                    t("正在整理模型設定…", "Finishing model setup…")
+                } else if item.started {
+                    t("正在下載：\(item.repo)", "Downloading \(item.repo)")
+                } else {
+                    t("正在準備下載：\(item.repo)", "Preparing to download \(item.repo)")
+                }
+                Label(title + (external ? "" : elapsedLabel), systemImage: "arrow.down.circle")
+                    .font(.headline)
+                    .lineLimit(2)
+                Spacer()
+                if !item.finished {
+                    let toggle: DownloadControlAction = dashboard.downloadPaused ? .resume : .pause
+                    Button(t(dashboard.downloadPaused ? "繼續" : "暫停", dashboard.downloadPaused ? "Resume" : "Pause")) {
+                        dashboard.requestDownloadControl(toggle)
+                    }
+                    .disabled(!dashboard.canSendDownloadControl)
+                    .fixedSize()
+                    .accessibilityLabel(t(toggle.title))
+                    Button(t("取消", "Cancel")) { dashboard.requestDownloadControl(.cancel) }
+                        .disabled(dashboard.downloadControlBusy || dashboard.downloadCancelling ||
+                                  (!dashboard.canSendDownloadControl && (external || !dashboard.canCancelRunning)))
+                        .fixedSize()
+                        .accessibilityLabel(t(DownloadControlAction.cancel.title))
+                        .help(t("取消並清理未完成的下載檔案", "Cancel and clean up this download's partial files"))
+                }
+            }
+            if let totalBytes = item.totalBytes, totalBytes > 0, item.bytes > 0 {
+                let displayTotal = max(totalBytes, item.bytes)
+                let pct = Double(item.bytes) / Double(displayTotal)
+                let amounts = "\(formatCompactBytes(item.bytes)) / \(formatCompactBytes(displayTotal))"
+                ProgressView(value: pct) {
+                    HStack {
+                        Text(t("已下載 \(amounts)", "Downloaded \(amounts)"))
+                        Spacer()
+                        Text((pct * 100).rounded(.down) / 100, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            } else if let files = item.files, files.total > 0 {
+                ProgressView(value: Double(files.done), total: Double(files.total)) {
+                    Text(t("檔案進度：\(files.done) / \(files.total)", "Files: \(files.done) / \(files.total)"))
+                }
+            } else {
+                ProgressView(value: dashboard.downloadPaused ? 0.0 : nil)
+                    .progressViewStyle(.linear)
+                    .accessibilityLabel(t("等待下載進度", "Waiting for download progress"))
+                if item.bytes > 0 {
+                    let size = formatCompactBytes(item.bytes)
+                    Text(t("已下載 \(size)", "Downloaded \(size)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let totalBytes = item.totalBytes, totalBytes > 0 {
+                    let size = formatCompactBytes(totalBytes)
+                    Text(t("預計總大小：\(size)", "Estimated size: \(size)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if external, dashboard.downloadControlStatus?.controlSocket == nil, !item.finished {
+                Text(t("外部下載尚未開放控制。若是由舊版啟動，請回原處取消。", "External controls are unavailable. Cancel downloads started with an older version at their source."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !dashboard.downloadPaused, item.files == nil, item.bytes == 0, let line = dashboard.liveLine {
+                Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    private var auxiliaryFeedback: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let running = dashboard.auxiliaryRunning {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(t("正在\(running.zh)…", "\(running.en)…"))
+                }
+            } else if let result = dashboard.auxiliaryResult {
+                HStack {
+                    Label(t(result.message), systemImage: result.failed ? "exclamationmark.triangle" : "checkmark.circle")
+                        .foregroundStyle(result.failed ? Color.red : Color.secondary)
+                    Spacer()
+                    Button { dashboard.dismissAuxiliaryResult() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(t("關閉通知", "Dismiss Message"))
+                }
+                if !result.details.isEmpty {
+                    commandDetails(result.details, expanded: $dashboard.showAuxiliaryDetails)
+                }
+            }
+        }
+    }
+
+    private func commandDetails(_ details: String, expanded: Binding<Bool>) -> some View {
+        DisclosureGroup(t("詳細資訊", "Details"), isExpanded: expanded) {
+            ScrollView {
+                Text(details)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+            }
+            .frame(maxHeight: 200)
+        }
+    }
+
     private var feedback: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let item = dashboard.download {
-                HStack {
-                    Text(
-                        dashboard.cancelling
-                            ? t("正在取消下載…", "Canceling download…")
-                            : item.finished
-                                ? t("正在整理模型設定…", "Finishing model setup…")
-                                : item.started
-                                    ? t("正在下載：\(item.repo)", "Downloading \(item.repo)") + elapsedLabel
-                                    : t("正在準備下載：\(item.repo)", "Preparing to download \(item.repo)") + elapsedLabel
-                    )
-                    Spacer()
-                    if !item.finished {
-                        Button(t("取消下載", "Cancel Download")) { dashboard.cancelRunning() }
-                            .disabled(dashboard.cancelling)
-                    }
-                }
-                if let totalBytes = item.totalBytes, totalBytes > 0, item.bytes > 0 {
-                    let displayTotal = max(totalBytes, item.bytes)
-                    let pct = Int(min(100, (Double(item.bytes) / Double(displayTotal)) * 100))
-                    let amounts = "\(formatCompactBytes(item.bytes)) / \(formatCompactBytes(displayTotal))"
-                    ProgressView(value: Double(item.bytes), total: Double(displayTotal)) {
-                        HStack {
-                            Text(t("已下載 \(amounts)", "Downloaded \(amounts)"))
-                            Spacer()
-                            Text("\(pct)%").monospacedDigit().foregroundStyle(.secondary)
-                        }
-                    }
-                    if let files = item.files {
-                        Text(t("檔案進度：\(files.done) / \(files.total)", "Files: \(files.done) / \(files.total)"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if let files = item.files {
-                    ProgressView(value: Double(files.done), total: Double(files.total)) {
-                        HStack {
-                            Text(t("檔案進度：\(files.done) / \(files.total)", "Files: \(files.done) / \(files.total)"))
-                            if let totalBytes = item.totalBytes, totalBytes > 0 {
-                                Spacer()
-                                Text(t("預計總大小：\(formatCompactBytes(totalBytes))", "Estimated size: \(formatCompactBytes(totalBytes))"))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    if item.bytes > 0 {
-                        Text(t("已寫入 \(formatCompactBytes(item.bytes)) 的模型資料", "Model data written: \(formatCompactBytes(item.bytes))"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    ProgressView().accessibilityLabel(t("等待下載進度", "Waiting for download progress"))
-                    if let line = dashboard.liveLine {
-                        Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-            } else if let running = dashboard.running {
+            if let running = dashboard.running {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(dashboard.cancelling ? t("正在取消…", "Canceling…") : t("正在\(running.zh)…", "\(running.en)…") + elapsedLabel)
@@ -1107,16 +1378,7 @@ struct DashboardView: View {
                     .foregroundStyle(dashboard.failed ? Color.red : Color.secondary)
             }
             if !dashboard.details.isEmpty, dashboard.running == nil {
-                DisclosureGroup(t("詳細資訊", "Details"), isExpanded: $dashboard.showDetails) {
-                    ScrollView {
-                        Text(dashboard.details)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(6)
-                    }
-                    .frame(maxHeight: 200)
-                }
+                commandDetails(dashboard.details, expanded: $dashboard.showDetails)
             }
         }
     }
@@ -1279,6 +1541,11 @@ struct DashboardView: View {
                     .foregroundStyle(.secondary)
             }
 
+            if dashboard.visibleDownload != nil {
+                Text(t("下載期間可以查看設定，下載完成後即可儲存。", "You can review settings during a download and save them once it finishes."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Divider()
             HStack {
                 Spacer()
