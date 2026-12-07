@@ -1,0 +1,211 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendKind {
+    MlxVlm,
+    MlxLm,
+    LlamaCpp,
+}
+
+impl std::fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackendKind::MlxVlm => write!(f, "mlx-vlm"),
+            BackendKind::MlxLm => write!(f, "mlx-lm"),
+            BackendKind::LlamaCpp => write!(f, "llama-cpp"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub alias: String,
+    pub repo: String,
+    pub revision: String,
+    pub local_path: PathBuf,
+    pub backend: BackendKind,
+    pub context_window: u32,
+    pub max_tokens: u32,
+    pub reasoning: bool,
+    pub vision: bool,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub api_key: String,
+    pub provider_id: String,
+    pub active_alias: Option<String>,
+    pub python_venv: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Registry {
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        let default_venv = state_dir().join("venv");
+        Self {
+            server: ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 8765,
+                api_key: "pi-local-key".to_string(),
+                provider_id: "pi-local".to_string(),
+                active_alias: None,
+                python_venv: default_venv,
+            },
+            models: Vec::new(),
+        }
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn state_dir() -> PathBuf {
+    home_dir().join(".local/share/pi-local")
+}
+
+pub fn registry_path() -> PathBuf {
+    state_dir().join("registry.toml")
+}
+
+pub fn pid_path() -> PathBuf {
+    state_dir().join("server.pid")
+}
+
+pub fn log_path() -> PathBuf {
+    state_dir().join("server.log")
+}
+
+pub fn pi_models_json_path() -> PathBuf {
+    home_dir().join(".pi/agent/models.json")
+}
+
+pub fn pi_binary_path() -> PathBuf {
+    let default = home_dir().join(".pi/agent/bin/pi");
+    if default.exists() {
+        default
+    } else {
+        PathBuf::from("pi")
+    }
+}
+
+impl Registry {
+    pub fn load() -> Result<Self> {
+        let path = registry_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let reg: Self = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        Ok(reg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = state_dir();
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        let path = registry_path();
+        let raw = toml::to_string_pretty(self).context("Failed to serialize registry")?;
+        fs::write(&path, raw).with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn find_model(&self, alias: &str) -> Option<&ModelEntry> {
+        self.models.iter().find(|m| m.alias == alias)
+    }
+
+    pub fn upsert_model(&mut self, entry: ModelEntry) {
+        if let Some(existing) = self.models.iter_mut().find(|m| m.alias == entry.alias) {
+            *existing = entry;
+        } else {
+            self.models.push(entry);
+        }
+    }
+
+    pub fn remove_model(&mut self, alias: &str) -> Option<ModelEntry> {
+        let idx = self.models.iter().position(|m| m.alias == alias)?;
+        if self.server.active_alias.as_deref() == Some(alias) {
+            self.server.active_alias = None;
+        }
+        Some(self.models.remove(idx))
+    }
+
+    pub fn python_bin(&self) -> PathBuf {
+        self.server.python_venv.join("bin/python")
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}/v1", self.server.host, self.server.port)
+    }
+
+    pub fn health_url(&self) -> String {
+        format!("http://{}:{}/health", self.server.host, self.server.port)
+    }
+}
+
+pub fn default_alias_from_repo(repo: &str) -> String {
+    repo.rsplit('/')
+        .next()
+        .unwrap_or(repo)
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_derivation_works() {
+        assert_eq!(
+            default_alias_from_repo("lmstudio-community/Inkling-2-Mini-MLX-4bit"),
+            "inkling-2-mini-mlx-4bit"
+        );
+        assert_eq!(
+            default_alias_from_repo("mlx-community/Qwen2.5-Coder-7B.4bit"),
+            "qwen2-5-coder-7b-4bit"
+        );
+    }
+}

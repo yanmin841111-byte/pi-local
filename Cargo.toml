@@ -1,0 +1,18 @@
+[package]
+name = "pi-local"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight Rust control plane for managing local open-source models (MLX / llama.cpp) for the Pi coding agent"
+license = "MIT"
+repository = "https://github.com/yanmin841111-byte/pi-local"
+keywords = ["pi", "mlx", "llm", "local-ai", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2", features = ["json"] }
