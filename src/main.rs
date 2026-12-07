@@ -56,7 +56,7 @@ enum Commands {
         #[arg(long)]
         no_vision: bool,
         /// Extra arguments passed to the backend server (repeatable)
-        #[arg(long = "extra-arg")]
+        #[arg(long = "extra-arg", allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
     /// List registered local models
