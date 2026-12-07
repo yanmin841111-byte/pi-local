@@ -2,6 +2,9 @@ use crate::config::{BackendKind, ModelEntry, Registry, log_path, pid_path, state
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -20,6 +23,45 @@ pub fn find_uv() -> Option<String> {
         return Some(fallback.to_string_lossy().to_string());
     }
     None
+}
+
+pub fn find_pi() -> Option<PathBuf> {
+    let default = crate::config::home_dir().join(".pi/agent/bin/pi");
+    if default.is_file() {
+        return Some(default);
+    }
+    if let Ok(out) = Command::new("which").arg("pi").output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
+/// Fast, subprocess-free check that both the managed Python binary and `mlx_vlm`
+/// package directory exist inside the configured virtual environment.
+pub fn is_runtime_ready(reg: &Registry) -> bool {
+    if !reg.python_bin().is_file() {
+        return false;
+    }
+    if reg.server.python_venv.join("bin/mlx_vlm.server").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(reg.server.python_venv.join("lib")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("python")
+            && entry.path().join("site-packages/mlx_vlm").is_dir()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn ensure_venv(reg: &Registry) -> Result<()> {
@@ -220,15 +262,19 @@ pub fn start_model(reg: &mut Registry, model: &ModelEntry) -> Result<()> {
     let staged_link = staging.path().join("alias");
     std::os::unix::fs::symlink(target, &staged_link)?;
     fs::rename(staged_link, link)?;
+
+    let log_file_path = log_path();
+    rotate_log_if_needed(&log_file_path, 2 * 1024 * 1024);
+    let log_offset = fs::metadata(&log_file_path).map(|m| m.len()).unwrap_or(0);
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_path())
-        .with_context(|| format!("Failed to open {}", log_path().display()))?;
+        .open(&log_file_path)
+        .with_context(|| format!("Failed to open {}", log_file_path.display()))?;
     let log_err = log_file.try_clone()?;
 
     let mut cmd = Command::new(&py);
-    cmd.current_dir(&aliases).args([
+    cmd.process_group(0).current_dir(&aliases).args([
         "-m",
         "mlx_vlm.server",
         "--host",
@@ -262,12 +308,14 @@ pub fn start_model(reg: &mut Registry, model: &ModelEntry) -> Result<()> {
         crate::config::atomic_write(&pid_path(), child.id().to_string().as_bytes())?;
 
         println!("Loading `{}` ({})...", model.alias, model.repo);
+        let mut last_stage = String::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(300);
         while std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait()? {
                 bail!(
-                    "Server process exited ({status}). See {}",
-                    log_path().display()
+                    "Server process exited ({status}). See {}{}",
+                    log_file_path.display(),
+                    format_log_tail(&log_file_path, log_offset, 20)
                 );
             }
             if let Some(info) = health_check(reg) {
@@ -283,13 +331,30 @@ pub fn start_model(reg: &mut Registry, model: &ModelEntry) -> Result<()> {
                     reg.server.active_alias = Some(model.alias.clone());
                     return Ok(());
                 }
+                if let Some(stage) = info
+                    .pointer("/model_load_progress/stage")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "ready")
+                {
+                    let pct = info
+                        .pointer("/model_load_progress/stage_percent")
+                        .and_then(Value::as_f64)
+                        .map(|p| format!(" ({:.0}%)", p))
+                        .unwrap_or_default();
+                    let label = format!("Loading stage: {stage}{pct}");
+                    if label != last_stage {
+                        println!("{label}");
+                        last_stage = label;
+                    }
+                }
                 if let Some(failures) = info.get("preload_failures").and_then(Value::as_object)
                     && !failures.is_empty()
                 {
                     bail!(
-                        "Model preload failed: {}. See {}",
+                        "Model preload failed: {}. See {}{}",
                         serde_json::to_string(failures).unwrap_or_default(),
-                        log_path().display()
+                        log_file_path.display(),
+                        format_log_tail(&log_file_path, log_offset, 20)
                     );
                 }
             }
@@ -297,9 +362,10 @@ pub fn start_model(reg: &mut Registry, model: &ModelEntry) -> Result<()> {
         }
 
         bail!(
-            "Timed out waiting for model `{}` to load. See {}",
+            "Timed out waiting for model `{}` to load. See {}{}",
             model.alias,
-            log_path().display()
+            log_file_path.display(),
+            format_log_tail(&log_file_path, log_offset, 20)
         )
     })();
     if startup.is_err() {
@@ -310,6 +376,47 @@ pub fn start_model(reg: &mut Registry, model: &ModelEntry) -> Result<()> {
         let _ = fs::remove_file(pid_path());
     }
     startup
+}
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() > max_bytes
+    {
+        let backup = path.with_extension("log.old");
+        let _ = fs::rename(path, backup);
+    }
+}
+
+fn format_log_tail(path: &Path, offset: u64, max_lines: usize) -> String {
+    let tail = read_log_tail(path, offset, max_lines);
+    if tail.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRecent server log output:\n{tail}")
+    }
+}
+
+fn read_log_tail(path: &Path, offset: u64, max_lines: usize) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = offset.min(len).max(len.saturating_sub(64 * 1024));
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let from = lines.len().saturating_sub(max_lines);
+    lines[from..].join("\n")
 }
 
 pub fn valid_alias(alias: &str) -> bool {
@@ -324,6 +431,7 @@ pub fn valid_alias(alias: &str) -> bool {
 
 pub fn smoke_test(reg: &Registry, model: &ModelEntry) -> Result<()> {
     use std::io::BufReader;
+    println!("Testing streaming reply from `{}`...", model.alias);
     let response = ureq::post(&format!("{}/chat/completions", reg.base_url()))
         .timeout(Duration::from_secs(60))
         .set("Authorization", &format!("Bearer {}", reg.server.api_key))

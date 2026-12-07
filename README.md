@@ -35,17 +35,43 @@ pi-local pull lmstudio-community/Inkling-2-Mini-MLX-4bit --alias inkling
 pi-local run inkling
 ```
 
+## macOS App（本機管理介面）
+
+**Pi Local.app** is a native SwiftUI app for Apple Silicon Macs running macOS 13 or later. Use the globe menu in the toolbar to switch between **English** and **繁體中文** instantly. The app remembers your choice; diagnostic logs remain in their original language.
+
+在 Finder 雙擊 **Pi Local.app** 即可使用。可從工具列的地球圖示切換**繁體中文／英文**，不需重新開啟 App；下次啟動會保留選擇。診斷紀錄維持原文。
+
+- 首次使用：若尚未安裝 `uv`，App 會顯示官方安裝說明；回到 App 後可按「準備環境」。
+- 按「下載模型…」，貼上 Hugging Face 模型網址（含 `/tree/main`）或輸入 MLX 模型名稱（`組織/模型`）。系統會預先檢查模型格式、自動從模型設定檔偵測 Context 長度與圖片／推理能力，並以寫入容量與總大小顯示下載進度。
+- 按「取消下載」可中斷傳輸。到「未完成的下載」繼續下載，或刪除未註冊模型的檔案。下載時按 `Cmd+Q` 可選擇中斷並結束；其他操作完成後才能結束。
+- 按「載入」切換模型，或一鍵複製 `pi-local run <alias>` 指令串接 Pi；亦可在「操作」選單調整模型設定、檢查更新、啟用新版、回復上一版本或移除模型（可選擇「移除並刪除快取檔案」或「只移除註冊、保留共用快取」），並在伺服器「更多」選單單獨更新 `mlx-vlm` 執行環境。
+- 關閉 App 視窗不等於停止模型；要釋放記憶體，請按「停止伺服器」。
+
+### 從原始碼打包
+
+需要 Rust 與提供 macOS SDK 的 Xcode 或 Command Line Tools。建置一次後即可從 `dist/` 開啟 App；也可以把 App 拖到「應用程式」。App 內已包含 Rust 執行檔，使用者不需要安裝 Rust。
+
+```bash
+./macos/build-app.sh
+open 'dist/Pi Local.app'
+```
+
+此建置採本機簽章（ad hoc）。若要提供其他 Mac 下載安裝，應另外做 Developer ID 簽章及 Apple 公證。
+
+Run the desktop smoke tests with `bash macos/test-app.sh`.
+
 ## Commands
 
 | Command | Description |
 |---|---|
-| `pi-local init [--port 8765] [--venv <path>]` | Initialize `~/.local/share/pi-local/registry.toml` and managed `uv` venv |
-| `pi-local pull <hf-repo> [--alias <name>]` | Download a model from Hugging Face, register it, and sync Pi's `models.json` |
-| `pi-local ls` | List registered models, pinned SHAs, context sizes, and active state |
-| `pi-local update [alias] [--runtime]` | Download and stage newer revisions without switching; `--runtime` requires the server to be stopped |
+| `pi-local init [--port <port>] [--venv <path>]` | Initialize the registry and managed `uv` venv; keeps the configured port (8765 on first use) unless overridden |
+| `pi-local pull <hf-repo-or-url> [--alias <name>]` | Precheck and download an MLX model from Hugging Face, auto-detect capabilities (`context`, `vision`, `reasoning`), and sync Pi's `models.json` |
+| `pi-local config <alias> [--context <n>] [--max-tokens <n>] [--vision <bool>] [--reasoning <bool>]` | Inspect or update token limits and capabilities for a registered model without re-downloading |
+| `pi-local ls` | List registered models, pinned SHAs, context sizes, disk usage, capabilities, and active state |
+| `pi-local update [alias] [--runtime [--no-models]]` | Download and stage newer revisions without switching; `--runtime` upgrades `mlx-vlm` (requires server stopped) |
 | `pi-local activate <alias>` | Load and test the staged revision with a streaming reply before updating Pi |
 | `pi-local rollback <alias>` | Load and test the previous revision, then restore it in Pi |
-| `pi-local rm <alias> [--purge-cache]` | Unregister a model; with `--purge-cache`, preview and confirm deleting the registered revision from the shared Hugging Face cache |
+| `pi-local rm <alias> [--purge-cache \| --purge-model-cache]` | Unregister a model; `--purge-cache` previews and confirms deletion of the registered revision; `--purge-model-cache` deletes the repo's cached revisions and partial downloads unless another alias references it |
 | `pi-local start <alias>` | Load a model on `127.0.0.1` (stops any previously loaded model first) |
 | `pi-local stop` | Stop the local server and release memory |
 | `pi-local status` | Print endpoint, PID, active model, and `/health` response |
