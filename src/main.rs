@@ -6,10 +6,9 @@ mod runtime;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::{
-    BackendKind, ModelEntry, Registry, default_alias_from_repo, dir_size_bytes, pi_binary_path,
+    BackendKind, ModelEntry, Registry, default_alias_from_repo, pi_binary_path,
     pi_models_json_path, registry_path,
 };
-use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -61,7 +60,7 @@ enum Commands {
     },
     /// List registered local models
     Ls,
-    /// Check Hugging Face for newer model revisions and update
+    /// Download new revisions without changing the active version
     Update {
         /// Specific model alias to update (omit to check all)
         alias: Option<String>,
@@ -69,11 +68,15 @@ enum Commands {
         #[arg(long)]
         runtime: bool,
     },
-    /// Remove a registered model (and optionally delete its HF cache)
+    /// Test and activate a staged revision
+    Activate { alias: String },
+    /// Test and restore the previous revision
+    Rollback { alias: String },
+    /// Remove a registered model (and optionally purge its cached revision)
     Rm {
         /// Model alias to remove
         alias: String,
-        /// Delete downloaded model files from ~/.cache/huggingface/hub
+        /// Preview and confirm removal of this cached revision only
         #[arg(long)]
         purge_cache: bool,
     },
@@ -102,6 +105,14 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let lock = if matches!(
+        cli.command,
+        Commands::Ls | Commands::Status | Commands::Doctor
+    ) {
+        None
+    } else {
+        Some(config::lock_state()?)
+    };
     match cli.command {
         Commands::Init { port, venv } => cmd_init(port, venv),
         Commands::Pull {
@@ -123,25 +134,35 @@ fn main() -> Result<()> {
         ),
         Commands::Ls => cmd_ls(),
         Commands::Update { alias, runtime } => cmd_update(alias, runtime),
+        Commands::Activate { alias } => cmd_activate(&alias, false),
+        Commands::Rollback { alias } => cmd_activate(&alias, true),
         Commands::Rm { alias, purge_cache } => cmd_rm(&alias, purge_cache),
         Commands::Start { alias } => cmd_start(&alias),
         Commands::Stop => cmd_stop(),
         Commands::Status => cmd_status(),
         Commands::Sync => cmd_sync(),
-        Commands::Run { alias, pi_args } => cmd_run(&alias, pi_args),
+        Commands::Run { alias, pi_args } => cmd_run(&alias, pi_args, lock),
         Commands::Doctor => cmd_doctor(),
     }
 }
 
 fn cmd_init(port: u16, venv: Option<PathBuf>) -> Result<()> {
     let mut reg = Registry::load()?;
+    anyhow::ensure!(
+        runtime::read_running_pid(&reg).is_none(),
+        "Stop the running server before reconfiguring it"
+    );
+    anyhow::ensure!(port != 0, "Port must not be zero");
     reg.server.port = port;
     if let Some(v) = venv {
         reg.server.python_venv = v;
     }
     reg.save()?;
     runtime::ensure_venv(&reg)?;
-    println!("Initialized pi-local registry at {}", registry_path().display());
+    println!(
+        "Initialized pi-local registry at {}",
+        registry_path().display()
+    );
     println!("Managed Python: {}", reg.python_bin().display());
     Ok(())
 }
@@ -156,6 +177,15 @@ fn cmd_pull(
     extra_args: Vec<String>,
 ) -> Result<()> {
     let mut reg = Registry::load()?;
+    let model_alias = alias.unwrap_or_else(|| default_alias_from_repo(repo));
+    anyhow::ensure!(
+        runtime::valid_alias(&model_alias),
+        "Alias must contain only letters, digits, hyphens, or underscores"
+    );
+    anyhow::ensure!(
+        reg.find_model(&model_alias).is_none(),
+        "Alias `{model_alias}` is registered; use `update` or choose another alias"
+    );
     runtime::ensure_venv(&reg)?;
 
     println!("Querying Hugging Face for `{repo}`...");
@@ -167,8 +197,6 @@ fn cmd_pull(
     );
 
     let local_path = hf::snapshot_download(&reg.python_bin(), repo, &info.sha)?;
-    let model_alias = alias.unwrap_or_else(|| default_alias_from_repo(repo));
-
     let entry = ModelEntry {
         alias: model_alias.clone(),
         repo: repo.to_string(),
@@ -198,8 +226,8 @@ fn cmd_ls() -> Result<()> {
 
     let active = reg.server.active_alias.as_deref();
     println!(
-        "{:<24} {:<10} {:<9} {:<8} {:<8} {}",
-        "ALIAS", "BACKEND", "SHA", "CTX", "STATE", "REPO"
+        "{:<24} {:<10} {:<9} {:<8} {:<8} REPO",
+        "ALIAS", "BACKEND", "SHA", "CTX", "STATE"
     );
     for m in &reg.models {
         let short_sha = &m.revision[..m.revision.len().min(7)];
@@ -213,6 +241,12 @@ fn cmd_ls() -> Result<()> {
             "{:<24} {:<10} {:<9} {:<8} {:<8} {}",
             m.alias, m.backend, short_sha, m.context_window, state, m.repo
         );
+        if let Some(pending) = reg.pending.get(&m.alias) {
+            println!(
+                "  Staged {} — pi-local activate {}",
+                pending.revision, m.alias
+            );
+        }
     }
     Ok(())
 }
@@ -220,6 +254,10 @@ fn cmd_ls() -> Result<()> {
 fn cmd_update(alias: Option<String>, upgrade_rt: bool) -> Result<()> {
     let mut reg = Registry::load()?;
     if upgrade_rt {
+        anyhow::ensure!(
+            runtime::read_running_pid(&reg).is_none(),
+            "Stop the running server before upgrading its runtime"
+        );
         runtime::upgrade_runtime(&reg)?;
     }
 
@@ -235,7 +273,6 @@ fn cmd_update(alias: Option<String>, upgrade_rt: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut updated_any = false;
     for target in targets {
         let Some(existing) = reg.find_model(&target).cloned() else {
             bail!("Unknown model alias `{target}`");
@@ -258,44 +295,100 @@ fn cmd_update(alias: Option<String>, upgrade_rt: bool) -> Result<()> {
         let mut updated = existing;
         updated.revision = info.sha;
         updated.local_path = new_path;
-        reg.upsert_model(updated);
-        updated_any = true;
-    }
-
-    if updated_any {
+        reg.pending.insert(target.clone(), updated);
         reg.save()?;
-        let synced = pi_sync::sync_models_json(&reg)?;
-        println!("Updated registry and synced {}", synced.display());
+        println!("Staged `{target}`. Run `pi-local activate {target}` to test and switch.");
     }
+    Ok(())
+}
+
+fn cmd_activate(alias: &str, rollback: bool) -> Result<()> {
+    let mut reg = Registry::load()?;
+    let original = reg.clone();
+    let current = reg
+        .find_model(alias)
+        .cloned()
+        .context("Unknown model alias")?;
+    let candidates = if rollback {
+        &reg.previous
+    } else {
+        &reg.pending
+    };
+    let candidate = candidates
+        .get(alias)
+        .cloned()
+        .context("No revision available for this operation")?;
+    let was_running = runtime::read_running_pid(&reg).is_some();
+    let prior_active = reg
+        .server
+        .active_alias
+        .as_deref()
+        .and_then(|a| reg.find_model(a))
+        .cloned();
+    let result = (|| -> Result<()> {
+        runtime::start_model(&mut reg, &candidate)?;
+        runtime::smoke_test(&reg, &candidate)?;
+        reg.upsert_model(candidate.clone());
+        reg.previous.insert(alias.to_owned(), current);
+        if !rollback {
+            reg.pending.remove(alias);
+        }
+        reg.save()?;
+        pi_sync::sync_models_json(&reg)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let mut restored = original;
+        let recovery = (|| -> Result<()> {
+            if was_running {
+                let model = prior_active.context("Previous running model is unknown")?;
+                runtime::start_model(&mut restored, &model)?;
+            } else {
+                runtime::stop_server(&restored)?;
+                restored.server.active_alias = None;
+            }
+            restored.save()?;
+            Ok(())
+        })();
+        if let Err(recovery_err) = recovery {
+            bail!("Revision switch failed: {err:#}; recovery failed: {recovery_err:#}");
+        }
+        return Err(err).context("Revision switch failed; previous configuration restored");
+    }
+    println!("Active revision for `{alias}`: {}", candidate.revision);
     Ok(())
 }
 
 fn cmd_rm(alias: &str, purge_cache: bool) -> Result<()> {
     let mut reg = Registry::load()?;
     let is_active = reg.server.active_alias.as_deref() == Some(alias);
-    let Some(removed) = reg.remove_model(alias) else {
-        bail!("Unknown model alias `{alias}`");
-    };
-
-    if is_active {
-        let _ = runtime::stop_server(&reg);
+    let removed = reg
+        .find_model(alias)
+        .cloned()
+        .with_context(|| format!("Unknown model alias `{alias}`"))?;
+    if purge_cache {
+        anyhow::ensure!(
+            !reg.models
+                .iter()
+                .chain(reg.pending.values())
+                .chain(reg.previous.values())
+                .any(|m| m.alias != alias
+                    && m.repo == removed.repo
+                    && m.revision == removed.revision),
+            "This revision is referenced by another alias; remove without --purge-cache"
+        );
     }
+    if is_active {
+        runtime::stop_server(&reg)?;
+    }
+    reg.remove_model(alias);
+    reg.pending.remove(alias);
+    reg.previous.remove(alias);
     reg.save()?;
     let synced = pi_sync::sync_models_json(&reg)?;
     println!("Removed `{alias}` and synced {}", synced.display());
-
     if purge_cache {
-        let cache_dir = hf::hf_cache_repo_dir(&removed.repo);
-        if cache_dir.exists() {
-            let size = dir_size_bytes(&cache_dir);
-            fs::remove_dir_all(&cache_dir)
-                .with_context(|| format!("Failed to delete {}", cache_dir.display()))?;
-            println!(
-                "Purged cache {} ({})",
-                cache_dir.display(),
-                hf::format_bytes(size)
-            );
-        }
+        hf::purge_revision(&reg.python_bin(), &removed)?;
     }
     Ok(())
 }
@@ -307,6 +400,7 @@ fn cmd_start(alias: &str) -> Result<()> {
         .cloned()
         .with_context(|| format!("Unknown model alias `{alias}`. Run `pi-local ls` to list."))?;
     runtime::start_model(&mut reg, &model)?;
+    reg.save()?;
     println!("`{}` is ready at {}", model.alias, reg.base_url());
     Ok(())
 }
@@ -329,7 +423,8 @@ fn cmd_status() -> Result<()> {
     println!("Endpoint: {}", reg.base_url());
     println!(
         "PID:      {}",
-        pid.map(|p| p.to_string()).unwrap_or_else(|| "stopped".to_string())
+        pid.map(|p| p.to_string())
+            .unwrap_or_else(|| "stopped".to_string())
     );
     println!(
         "Active:   {}",
@@ -350,7 +445,7 @@ fn cmd_sync() -> Result<()> {
     Ok(())
 }
 
-fn cmd_run(alias: &str, pi_args: Vec<String>) -> Result<()> {
+fn cmd_run(alias: &str, pi_args: Vec<String>, lock: Option<std::fs::File>) -> Result<()> {
     let mut reg = Registry::load()?;
     let model = reg
         .find_model(alias)
@@ -358,7 +453,9 @@ fn cmd_run(alias: &str, pi_args: Vec<String>) -> Result<()> {
         .with_context(|| format!("Unknown model alias `{alias}`. Run `pi-local ls` to list."))?;
 
     runtime::start_model(&mut reg, &model)?;
+    reg.save()?;
     pi_sync::sync_models_json(&reg)?;
+    drop(lock);
 
     let pi_bin = pi_binary_path();
     let err = Command::new(&pi_bin)
@@ -366,7 +463,7 @@ fn cmd_run(alias: &str, pi_args: Vec<String>) -> Result<()> {
             "--provider",
             &reg.server.provider_id,
             "--model",
-            &model.local_path.to_string_lossy(),
+            &model.alias,
         ])
         .args(pi_args)
         .exec();
@@ -384,7 +481,11 @@ fn cmd_doctor() -> Result<()> {
     println!(
         "Python:     {} ({})",
         py.display(),
-        if py.exists() { "ok" } else { "MISSING - run `pi-local init`" }
+        if py.exists() {
+            "ok"
+        } else {
+            "MISSING - run `pi-local init`"
+        }
     );
     let pi_bin = pi_binary_path();
     println!("Pi binary:  {}", pi_bin.display());
@@ -392,7 +493,11 @@ fn cmd_doctor() -> Result<()> {
     println!(
         "Pi models:  {} ({})",
         models_json.display(),
-        if models_json.exists() { "ok" } else { "not created yet" }
+        if models_json.exists() {
+            "ok"
+        } else {
+            "not created yet"
+        }
     );
     println!("Models:     {} registered", reg.models.len());
     println!(

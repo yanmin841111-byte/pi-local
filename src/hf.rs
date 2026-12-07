@@ -11,12 +11,26 @@ pub struct HfModelInfo {
 }
 
 pub fn fetch_model_info(repo: &str) -> Result<HfModelInfo> {
+    if !(1..=2).contains(&repo.split('/').count())
+        || !repo.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    {
+        bail!("Invalid Hugging Face model repo ID");
+    }
     let url = format!("https://huggingface.co/api/models/{repo}");
-    let mut req = ureq::get(&url).set("User-Agent", "pi-local/0.1");
-    if let Ok(token) = std::env::var("HF_TOKEN") {
-        if !token.trim().is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", token.trim()));
-        }
+    let mut req = ureq::get(&url)
+        .set("User-Agent", "pi-local/0.1")
+        .timeout(std::time::Duration::from_secs(30));
+    if let Ok(token) = std::env::var("HF_TOKEN")
+        && !token.trim().is_empty()
+    {
+        req = req.set("Authorization", &format!("Bearer {}", token.trim()));
     }
     let resp = req
         .call()
@@ -66,11 +80,42 @@ print("PI_LOCAL_SNAPSHOT=" + path, flush=True)
     bail!("Download completed but snapshot path was not returned")
 }
 
-pub fn hf_cache_repo_dir(repo: &str) -> PathBuf {
-    let encoded = format!("models--{}", repo.replace('/', "--"));
-    crate::config::home_dir()
-        .join(".cache/huggingface/hub")
-        .join(encoded)
+pub fn purge_revision(python: &Path, model: &crate::config::ModelEntry) -> Result<()> {
+    let script = r#"
+import sys
+from pathlib import Path
+from huggingface_hub import scan_cache_dir
+repo_id, sha, snapshot = sys.argv[1:]
+snapshot = Path(snapshot).resolve()
+cache = scan_cache_dir(snapshot.parent.parent.parent)
+for repo in cache.repos:
+    if repo.repo_type != 'model' or repo.repo_id != repo_id:
+        continue
+    for revision in repo.revisions:
+        if revision.commit_hash == sha and revision.snapshot_path.resolve() == snapshot:
+            plan = cache.delete_revisions(sha)
+            if plan.snapshots - {revision.snapshot_path} or plan.repos - {repo.repo_path}:
+                sys.exit('Refusing to purge: revision matches more than one snapshot')
+            print(f'Purge {repo_id}@{sha} ({plan.expected_freed_size_str} will be freed)? This cache may be shared. Type yes to confirm: ', end='', flush=True)
+            if sys.stdin.readline().strip() == 'yes':
+                plan.execute()
+            else:
+                print('Cache retained.')
+            sys.exit(0)
+sys.exit('Snapshot is not present in this Hugging Face cache')
+"#;
+    let status = Command::new(python)
+        .arg("-c")
+        .arg(script)
+        .arg(&model.repo)
+        .arg(&model.revision)
+        .arg(&model.local_path)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Hugging Face cache cleanup failed ({status})"
+    );
+    Ok(())
 }
 
 pub fn format_bytes(bytes: u64) -> String {

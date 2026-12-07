@@ -42,14 +42,18 @@ pi-local run inkling
 | `pi-local init [--port 8765] [--venv <path>]` | Initialize `~/.local/share/pi-local/registry.toml` and managed `uv` venv |
 | `pi-local pull <hf-repo> [--alias <name>]` | Download a model from Hugging Face, register it, and sync Pi's `models.json` |
 | `pi-local ls` | List registered models, pinned SHAs, context sizes, and active state |
-| `pi-local update [alias] [--runtime]` | Check Hugging Face for newer revisions (and optionally upgrade `mlx-vlm`) |
-| `pi-local rm <alias> [--purge-cache]` | Unregister a model and optionally delete its Hugging Face cache |
+| `pi-local update [alias] [--runtime]` | Download and stage newer revisions without switching; `--runtime` requires the server to be stopped |
+| `pi-local activate <alias>` | Load and test the staged revision with a streaming reply before updating Pi |
+| `pi-local rollback <alias>` | Load and test the previous revision, then restore it in Pi |
+| `pi-local rm <alias> [--purge-cache]` | Unregister a model; with `--purge-cache`, preview and confirm deleting the registered revision from the shared Hugging Face cache |
 | `pi-local start <alias>` | Load a model on `127.0.0.1` (stops any previously loaded model first) |
 | `pi-local stop` | Stop the local server and release memory |
 | `pi-local status` | Print endpoint, PID, active model, and `/health` response |
 | `pi-local sync` | Sync registered models into `~/.pi/agent/models.json` |
 | `pi-local run <alias> [-- <pi-args>...]` | Ensure the model is loaded and exec `pi` pointed at it |
 | `pi-local doctor` | Check `uv`, Python runtime, Pi binary, config, and server health |
+
+Pi uses your short alias as the model ID (e.g. `inkling`). The local backend resolves the alias to a pinned snapshot, so changing revisions doesn't change the ID. After upgrading from a path-based configuration, run `pi-local run <alias>` and reopen `/model`.
 
 ## Roadmap
 

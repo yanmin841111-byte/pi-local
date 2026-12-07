@@ -51,6 +51,10 @@ pub struct Registry {
     pub server: ServerConfig,
     #[serde(default)]
     pub models: Vec<ModelEntry>,
+    #[serde(default)]
+    pub pending: std::collections::BTreeMap<String, ModelEntry>,
+    #[serde(default)]
+    pub previous: std::collections::BTreeMap<String, ModelEntry>,
 }
 
 impl Default for Registry {
@@ -66,6 +70,8 @@ impl Default for Registry {
                 python_venv: default_venv,
             },
             models: Vec::new(),
+            pending: Default::default(),
+            previous: Default::default(),
         }
     }
 }
@@ -111,18 +117,17 @@ impl Registry {
         }
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let reg: Self = toml::from_str(&raw)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        let reg: Self =
+            toml::from_str(&raw).with_context(|| format!("Failed to parse {}", path.display()))?;
         Ok(reg)
     }
 
     pub fn save(&self) -> Result<()> {
         let dir = state_dir();
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
         let path = registry_path();
         let raw = toml::to_string_pretty(self).context("Failed to serialize registry")?;
-        fs::write(&path, raw).with_context(|| format!("Failed to write {}", path.display()))?;
+        atomic_write(&path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -175,22 +180,27 @@ pub fn default_alias_from_repo(repo: &str) -> String {
         .collect()
 }
 
-pub fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
+pub fn lock_state() -> Result<fs::File> {
+    fs::create_dir_all(state_dir())?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_dir().join("operation.lock"))?;
+    lock.try_lock()
+        .context("Another pi-local operation is in progress")?;
+    Ok(lock)
+}
+
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("Missing parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -14,8 +14,7 @@ pub fn sync_models_json_at(reg: &Registry, path: &Path) -> Result<()> {
     let mut root: Value = if path.exists() {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("Failed to parse {}", path.display()))?
+        serde_json::from_str(&raw).with_context(|| format!("Failed to parse {}", path.display()))?
     } else {
         json!({})
     };
@@ -50,8 +49,7 @@ pub fn sync_models_json_at(reg: &Registry, path: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let formatted = serde_json::to_string_pretty(&root)?;
-    fs::write(path, format!("{formatted}\n"))
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    crate::config::atomic_write(path, format!("{formatted}\n").as_bytes())?;
     Ok(())
 }
 
@@ -63,8 +61,8 @@ fn model_to_pi_json(m: &ModelEntry) -> Value {
     };
 
     let mut entry = json!({
-        "id": m.local_path.to_string_lossy(),
-        "name": format!("{} (pi-local)", m.alias),
+        "id": m.alias,
+        "name": m.alias,
         "contextWindow": m.context_window,
         "maxTokens": m.max_tokens,
         "input": input,
@@ -100,7 +98,8 @@ mod tests {
 
     #[test]
     fn preserves_other_providers_on_sync() {
-        let tmp = std::env::temp_dir().join("pi-local-test-models.json");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("models.json");
         fs::write(
             &tmp,
             r#"{"providers":{"custom":{"baseUrl":"http://localhost:9999/v1","api":"openai-completions","apiKey":"x","models":[]}}}"#,
@@ -124,7 +123,8 @@ mod tests {
         sync_models_json_at(&reg, &tmp).unwrap();
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
         assert!(parsed["providers"]["custom"].is_object());
-        assert_eq!(parsed["providers"]["pi-local"]["models"][0]["id"], "/tmp/demo");
+        assert_eq!(parsed["providers"]["pi-local"]["models"][0]["name"], "demo");
+        assert_eq!(parsed["providers"]["pi-local"]["models"][0]["id"], "demo");
         let _ = fs::remove_file(&tmp);
     }
 }
